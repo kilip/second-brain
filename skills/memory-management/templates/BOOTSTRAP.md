@@ -11,6 +11,7 @@
 - [ ] Auto-detect vault path (current working directory)
 - [ ] Auto-detect OS, device name, timezone, system language
 - [ ] Create `.agents/memory/DEVICE.md` from template
+- [ ] Add `.agents/memory/DEVICE.md` to git ignored file in `.agents/.gitignore`
 
 ### Step 2 — Vault Scan
 - [ ] Scan vault root for `README.md`, `AGENTS.md`, or any setup notes
@@ -41,7 +42,6 @@
 - [ ] Verify all three files exist: `USER.md`, `SOUL.md`, `DEVICE.md`
 - [ ] Inform user that memory is ready
 - [ ] Delete this file (`BOOTSTRAP.md`)
-- [ ] Add `.agents/memory/DEVICE.md` to git ignored file in `.agents/.gitignore`
 
 ---
 
