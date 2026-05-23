@@ -80,6 +80,28 @@ def run_git(args: list[str], cwd: Path) -> tuple[int, str, str]:
     )
     return result.returncode, result.stdout.strip(), result.stderr.strip()
 
+def check_remote(vault: Path, log: logging.Logger) -> bool:
+    """Verify a git remote exists and is reachable before attempting push."""
+    code, out, err = run_git(["remote", "-v"], vault)
+    if code != 0 or not out:
+        log.error(
+            "No git remote configured. "
+            "Run `git remote add origin <url>` inside your vault first."
+        )
+        return False
+
+    # Check reachability (ls-remote is a lightweight probe)
+    log.info("Checking remote reachability...")
+    code, out, err = run_git(["ls-remote", "--exit-code", "--heads", "origin"], vault)
+    if code != 0:
+        log.error(
+            f"Remote is unreachable or auth failed: {err or out}\n"
+            "Check your network connection and git credentials."
+        )
+        return False
+
+    return True
+
 def git_pull_rebase(vault: Path, log: logging.Logger) -> bool:
     log.info("Pulling latest changes (rebase)...")
     code, out, err = run_git(["pull", "--rebase", "--autostash"], vault)
@@ -112,10 +134,18 @@ def git_commit_push(vault: Path, log: logging.Logger) -> bool:
     # Pull rebase before push (avoid conflicts)
     git_pull_rebase(vault, log)
 
+    # Verify remote before pushing
+    if not check_remote(vault, log):
+        log.error("Skipping push — remote check failed. Will retry on next change.")
+        return False
+
     # Push
     code, out, err = run_git(["push"], vault)
     if code != 0:
-        log.error(f"Push failed: {err}")
+        log.error(
+            f"Push failed: {err}\n"
+            "Common causes: no remote set, auth error, or network issue."
+        )
         return False
     log.info("Pushed to remote.")
     return True
@@ -125,20 +155,28 @@ def git_commit_push(vault: Path, log: logging.Logger) -> bool:
 class VaultHandler(FileSystemEventHandler):
     def __init__(self, vault: Path, log: logging.Logger):
         super().__init__()
-        self.vault   = vault
-        self.log     = log
+        self.vault    = vault
+        self.log      = log
         self._pending = False
         self._last_event = 0.0
 
     def _should_ignore(self, path: str) -> bool:
+        try:
+            # Resolve to absolute and get path relative to vault root
+            rel = Path(path).resolve().relative_to(self.vault.resolve())
+        except ValueError:
+            # Path is outside the vault — ignore
+            return True
+
+        # Ignore if any path component matches IGNORED_DIRS
+        if any(part in IGNORED_DIRS for part in rel.parts):
+            return True
+
+        # Ignore by extension or hidden files
         p = Path(path)
-        # Ignore hidden/system dirs
-        for part in p.parts:
-            if part in IGNORED_DIRS:
-                return True
-        # Ignore by extension
         if p.suffix in IGNORED_EXTS or p.name.startswith("."):
             return True
+
         return False
 
     def on_any_event(self, event):
@@ -166,6 +204,13 @@ def run_sync(vault_path: Path):
         log.error("Not a git repository. Run `git init` first.")
         sys.exit(1)
 
+    # Verify remote on startup — warn but don't exit, local commits still work
+    if not check_remote(vault_path, log):
+        log.warning(
+            "Remote check failed on startup. "
+            "Local commits will still happen; push will retry on each sync attempt."
+        )
+
     # Initial pull on start
     git_pull_rebase(vault_path, log)
 
@@ -187,21 +232,41 @@ def run_sync(vault_path: Path):
 
 # ── Service installers ───────────────────────────────────────────────────────
 
-def get_python() -> str:
-    """Return path to current python / uv-run invocation."""
-    return sys.executable
+def get_exec() -> str:
+    """
+    Return the correct exec string for the service installer.
+
+    The script is designed to be run via `uv run`, NOT via a bare Python
+    interpreter, because uv handles the inline dependency (watchdog) declared
+    in the script header. Using sys.executable would point at whatever Python
+    uv spawned internally, which won't resolve the deps on its own.
+    """
+    script = Path(__file__).resolve()
+    uv = _find_uv()
+    return f"{uv} run {script}"
+
+def _find_uv() -> str:
+    """Locate the uv binary; fall back to 'uv' and let PATH handle it."""
+    import shutil
+    uv_path = shutil.which("uv")
+    if uv_path:
+        return uv_path
+    # Common install location when uv is installed via the official installer
+    fallback = Path.home() / ".cargo" / "bin" / "uv"
+    if fallback.exists():
+        return str(fallback)
+    return "uv"  # let the OS resolve it at runtime
 
 def install_linux(vault_path: Path):
     """Install as systemd user service."""
-    script  = Path(__file__).resolve()
-    python  = get_python()
+    exec_str = get_exec()
     unit    = f"""[Unit]
 Description=Obsidian Vault Git Sync
 After=network.target
 
 [Service]
 Type=simple
-ExecStart={python} {script} --vault {vault_path}
+ExecStart={exec_str} --vault {vault_path}
 Restart=on-failure
 RestartSec=10
 StandardOutput=journal
@@ -231,8 +296,13 @@ def uninstall_linux():
 
 def install_mac(vault_path: Path):
     """Install as launchd user agent."""
-    script = Path(__file__).resolve()
-    python = get_python()
+    exec_str = get_exec()
+    # Split exec_str into tokens for ProgramArguments
+    # e.g. "/home/user/.cargo/bin/uv run /path/to/git-sync.py --vault /path/to/vault"
+    # becomes individual <string> entries
+    exec_parts = exec_str.split() + ["--vault", str(vault_path)]
+    program_args = "\n    ".join(f"<string>{p}</string>" for p in exec_parts)
+
     plist  = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -242,10 +312,7 @@ def install_mac(vault_path: Path):
   <string>com.{SERVICE_NAME}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{python}</string>
-    <string>{script}</string>
-    <string>--vault</string>
-    <string>{vault_path}</string>
+    {program_args}
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -276,11 +343,10 @@ def uninstall_mac():
 
 def install_windows(vault_path: Path):
     """Install as Windows scheduled task (runs at logon, hidden)."""
-    script = Path(__file__).resolve()
-    python = get_python()
+    exec_str = get_exec()
     task_cmd = (
         f'schtasks /Create /F /TN "{SERVICE_NAME}" '
-        f'/TR "\\"{python}\\" \\"{script}\\" --vault \\"{vault_path}\\"" '
+        f'/TR "\\"{exec_str}\\" --vault \\"{vault_path}\\"" '
         f'/SC ONLOGON /RL HIGHEST /IT'
     )
     ret = os.system(task_cmd)

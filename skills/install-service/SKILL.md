@@ -48,7 +48,11 @@ env:                           # optional env vars
   MY_VAR: value
 ```
 
-If no manifest is present → **freestyle mode**: read the script, infer name/exec/trigger from its argparse help, `--install` flag, or inline comments. Ask one clarifying question only if trigger type is ambiguous.
+If no manifest is present → **freestyle mode**: read the script, infer name/exec/trigger from its argparse help, `--install` flag, or inline comments.
+
+If trigger type cannot be inferred, ask exactly one clarifying question:
+
+> "Should this run **continuously on boot** (like a daemon), on a **schedule** (e.g. every 5 minutes), or only when **a specific file/folder changes**?"
 
 ---
 
@@ -311,31 +315,90 @@ After installing, always verify:
 | macOS | `launchctl list \| grep <name>` |
 | Windows | `schtasks /Query /TN "<name>" /FO LIST` |
 
-If status shows error → check logs before retrying. Do not re-install without diagnosing first.
+If status shows error → follow the **Error Recovery** steps below before retrying.
 
 ---
 
-## Step 4 — Generate Uninstall Instructions
+## Step 4 — Error Recovery
+
+If the service fails to start or stops unexpectedly, diagnose before re-installing.
+
+### Diagnose first
+
+| OS | Log command |
+|----|-------------|
+| Linux | `journalctl --user -u <name> -n 50 --no-pager` |
+| macOS | `tail -n 50 ~/Library/Logs/<name>.err` |
+| Windows | `schtasks /Query /TN "<name>" /FO LIST` then check Event Viewer → Windows Logs → Application |
+
+### Common failure causes & fixes
+
+| Symptom | Likely cause | Fix |
+|---------|-------------|-----|
+| `command not found` / exit code 127 | `exec` path wrong or `uv` not in PATH in service env | Use absolute path to `uv` (e.g. `/home/user/.cargo/bin/uv`) |
+| Exit immediately, no output | Script crashes on import or startup | Run exec command manually in terminal to see raw error |
+| `permission denied` | Script not executable or wrong user | `chmod +x script.py` or check service user config |
+| Starts then dies in loop | `Restart=on-failure` + crash loop | Check logs, fix root cause before re-enabling |
+| Push/pull fails | No remote, bad credentials, no network | Run `git remote -v` and `git ls-remote origin` manually |
+| Works manually, fails as service | PATH or env vars missing in service context | Add `Environment=PATH=...` to unit file, or use full absolute paths in exec |
+
+### Recovery steps
+
+1. Stop the service
+2. Read the logs (table above)
+3. Fix the root cause
+4. Reload daemon if unit file was edited (`systemctl --user daemon-reload` on Linux)
+5. Start again and re-verify
+
+**Do not re-install without diagnosing first** — re-installing over a broken config won't fix the underlying issue.
+
+---
+
+## Step 5 — Generate Uninstall Instructions
 
 Always output uninstall commands alongside the install. Store them in:
 ```
 .agents/memory/services/<name>.md
 ```
 
-Template:
-```markdown
-# Service: <name>
+### Example output for `obsidian-git-sync` on Linux:
 
-**OS**: Linux / macOS / Windows
-**Exec**: <exec>
-**Trigger**: boot | schedule (<expr>) | event (<path>)
-**Installed**: <date>
+```markdown
+# Service: obsidian-git-sync
+
+**OS**: Linux (systemd user service)
+**Exec**: /home/user/.cargo/bin/uv run /home/user/.agents/skills/install-service/git-sync.py --vault /home/user/vault
+**Trigger**: boot (always-on daemon)
+**Installed**: 2025-01-15
 
 ## Uninstall
-<paste uninstall commands here>
+systemctl --user stop obsidian-git-sync
+systemctl --user disable obsidian-git-sync
+rm ~/.config/systemd/user/obsidian-git-sync.service
+systemctl --user daemon-reload
 
 ## Logs
-<paste log command here>
+journalctl --user -u obsidian-git-sync -f
+# Log files also at: /home/user/vault/.agents/memory/logs/git-sync-YYYY-MM-DD.log
+```
+
+### Example output for `obsidian-git-sync` on macOS:
+
+```markdown
+# Service: obsidian-git-sync
+
+**OS**: macOS (launchd user agent)
+**Exec**: /Users/user/.cargo/bin/uv run /Users/user/.agents/skills/install-service/git-sync.py --vault /Users/user/vault
+**Trigger**: boot (always-on daemon)
+**Installed**: 2025-01-15
+
+## Uninstall
+launchctl unload -w ~/Library/LaunchAgents/com.obsidian-git-sync.plist
+rm ~/Library/LaunchAgents/com.obsidian-git-sync.plist
+
+## Logs
+tail -f ~/Library/Logs/obsidian-git-sync.log
+# Log files also at: /Users/user/vault/.agents/memory/logs/git-sync-YYYY-MM-DD.log
 ```
 
 ---
@@ -359,4 +422,5 @@ Template:
 - If exec path contains spaces → always quote it
 - On Windows → warn user to run as Administrator
 - Never assume the service is running after install — always verify with status command
-- If trigger type cannot be inferred → ask exactly one clarifying question
+- If service fails after install → diagnose with logs before any retry or re-install
+- If trigger type cannot be inferred → ask exactly one clarifying question (see Step 0)
