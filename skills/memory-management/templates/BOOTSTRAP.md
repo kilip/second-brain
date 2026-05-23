@@ -41,6 +41,7 @@
 - [ ] Verify all three files exist: `USER.md`, `SOUL.md`, `DEVICE.md`
 - [ ] Inform user that memory is ready
 - [ ] Delete this file (`BOOTSTRAP.md`)
+- [ ] Add `.agents/memory/DEVICE.md` to git ignored file in `.agents/.gitignore`
 
 ---
 
